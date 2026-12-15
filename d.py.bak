@@ -1,0 +1,307 @@
+# app.py — JXE-CRYPT decoder / hook
+#
+# Two modes:
+#   --hook   : runs br_engine.py in-process with eval() hooked, writes realdecode.py
+#   --static : static analyzer — decodes XOR-111 strings, shows structure
+#
+# Usage:
+#   python app.py                     # auto: tries hook, falls back to static
+#   python app.py --hook              # force hook mode
+#   python app.py --static            # force static mode
+#   python app.py br_engine.py        # custom target
+
+import sys
+import os
+import re
+import ast
+import traceback
+
+XOR_KEY = 111
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  STATIC ANALYZER
+# ═══════════════════════════════════════════════════════════════════
+def xor_decode(nums):
+    try:
+        return ''.join(chr(x ^ XOR_KEY) for x in nums)
+    except Exception:
+        return None
+
+
+def analyze(target):
+    print("=" * 70)
+    print(f"  STATIC ANALYSIS — {target}")
+    print("=" * 70)
+
+    if not os.path.exists(target):
+        print(f"[!] File not found: {target}")
+        return
+
+    with open(target, "rb") as f:
+        raw = f.read()
+
+    try:
+        src = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        src = raw.decode("latin-1", errors="ignore")
+
+    print(f"[*] File size: {len(raw)} bytes")
+    print(f"[*] Lines: {len(src.splitlines())}")
+    print()
+
+    # ── XOR-111 decoded strings ─────────────────────────────────────
+    print("─" * 70)
+    print("XOR-111 DECODED STRINGS")
+    print("─" * 70)
+    seen = set()
+    for m in re.finditer(r'\b(\w+)\s*\(([\d,\s]+)\)', src):
+        try:
+            nums = [int(x.strip()) for x in m.group(2).split(',') if x.strip()]
+            if not nums or len(nums) > 100:
+                continue
+            dec = xor_decode(nums)
+            if dec and dec.isprintable() and dec not in seen:
+                seen.add(dec)
+                print(f"  {dec!r:50s}")
+        except (ValueError, TypeError):
+            continue
+
+    # ── Builtin aliases ─────────────────────────────────────────────
+    print()
+    print("─" * 70)
+    print("BUILTIN ALIASES")
+    print("─" * 70)
+    for m in re.finditer(r'^(\w+)\s*=\s*\w+\[\s*\w+\s*\(([\d,\s]+)\)\s*\]', src, re.MULTILINE):
+        try:
+            nums = [int(x.strip()) for x in m.group(2).split(',') if x.strip()]
+            dec = xor_decode(nums)
+            if dec:
+                print(f"  {m.group(1):22s} → __builtins__[{dec!r}]")
+        except ValueError:
+            continue
+
+    # ── Byte blob payloads ──────────────────────────────────────────
+    print()
+    print("─" * 70)
+    print("BYTE BLOB PAYLOADS")
+    print("─" * 70)
+    blobs = []
+    for m in re.finditer(r'^(\w+)\s*=\s*b[\'"]([^\'"]*)[\'"]', src, re.MULTILINE):
+        var, body = m.group(1), m.group(2)
+        blobs.append((var, len(body)))
+        print(f"  {var:34s}  {len(body):>9} bytes")
+    if not blobs:
+        print("  (none found — may be truncated)")
+
+    # ── Completeness check ──────────────────────────────────────────
+    print()
+    print("─" * 70)
+    print("FILE COMPLETENESS")
+    print("─" * 70)
+    try:
+        compile(src, target, 'exec')
+        print("  [✓] File compiles cleanly — complete")
+        complete = True
+    except SyntaxError as e:
+        print(f"  [✗] SyntaxError line {e.lineno}: {e.msg}")
+        print(f"      → file is TRUNCATED or corrupted")
+        complete = False
+
+    # ── Recommendation ──────────────────────────────────────────────
+    print()
+    print("─" * 70)
+    print("NEXT STEP")
+    print("─" * 70)
+    if complete:
+        print("  File is complete. Run with --hook to capture the decrypted source:")
+        print(f"    python {os.path.basename(__file__)} --hook {target}")
+    else:
+        print("  File is truncated. For a full payload you need the complete file.")
+        print("  If you already have it running somewhere, use --hook on the full file.")
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  HOOK MODE — run the file with eval() hooked
+# ═══════════════════════════════════════════════════════════════════
+CAPTURE_FILE = "realdecode.py"
+_captured = {"chunks": [], "done": False}
+
+
+def _install_hook():
+    """Replace eval/exec/compile in builtins so the file's eval() fires our capture."""
+    import builtins as _b
+    real_eval = _b.eval
+    real_exec = _b.exec
+    real_compile = _b.compile
+
+    def hooked_eval(src, *args, **kwargs):
+        if isinstance(src, (str, bytes)):
+            text = src if isinstance(src, str) else src.decode("utf-8", errors="ignore")
+            if _looks_like_python(text):
+                _captured["chunks"].append(text)
+                with open(CAPTURE_FILE, "w", encoding="utf-8") as f:
+                    f.write(text)
+                print(f"\n[✓] Captured decrypted source: {len(text)} bytes → {CAPTURE_FILE}")
+                _captured["done"] = True
+        return real_eval(src, *args, **kwargs)
+
+    def hooked_exec(src, *args, **kwargs):
+        if isinstance(src, (str, bytes)):
+            text = src if isinstance(src, str) else src.decode("utf-8", errors="ignore")
+            if _looks_like_python(text):
+                _captured["chunks"].append(text)
+                with open(CAPTURE_FILE, "w", encoding="utf-8") as f:
+                    f.write(text)
+                print(f"\n[✓] Captured decrypted source: {len(text)} bytes → {CAPTURE_FILE}")
+                _captured["done"] = True
+        return real_exec(src, *args, **kwargs)
+
+    def hooked_compile(src, filename, mode, *args, **kwargs):
+        code = real_compile(src, filename, mode, *args, **kwargs)
+        if isinstance(src, (str, bytes)):
+            text = src if isinstance(src, str) else src.decode("utf-8", errors="ignore")
+            if _looks_like_python(text) and len(text) > 200:
+                _captured["chunks"].append(text)
+                with open(CAPTURE_FILE, "w", encoding="utf-8") as f:
+                    f.write(text)
+                print(f"\n[✓] Captured compile target: {len(text)} bytes → {CAPTURE_FILE}")
+                _captured["done"] = True
+        return code
+
+    _b.eval = hooked_eval
+    _b.exec = hooked_exec
+    _b.compile = hooked_compile
+    return real_eval, real_exec, real_compile
+
+
+def _looks_like_python(text):
+    """Heuristic — is this string Python source?"""
+    if len(text) < 100:
+        return False
+    keywords = ["import ", "def ", "class ", "async ", "return ", "self.",
+                "print(", "for ", "while ", "if __name__"]
+    hits = sum(1 for k in keywords if k in text)
+    return hits >= 2
+
+
+def hook_run(target):
+    print("=" * 70)
+    print(f"  HOOK MODE — {target}")
+    print("=" * 70)
+    print(f"[*] Capturing eval/exec targets to {CAPTURE_FILE}")
+    print("[*] If the file is not truncated, realdecode.py will contain the decrypted source")
+    print()
+
+    if not os.path.exists(target):
+        print(f"[!] File not found: {target}")
+        return
+
+    real_eval, real_exec, real_compile = _install_hook()
+
+    namespace = {
+        "__name__": "__main__",
+        "__file__": os.path.abspath(target),
+        "__builtins__": __builtins__,
+    }
+
+    try:
+        with open(target, "r", encoding="utf-8", errors="ignore") as f:
+            src = f.read()
+        print(f"[*] Loaded {len(src)} bytes, executing...\n")
+        code = real_compile(src, target, "exec")
+        real_exec(code, namespace)
+    except SyntaxError as e:
+        print(f"\n[✗] SyntaxError at line {e.lineno}: {e.msg}")
+        print(f"[!] File is TRUNCATED — cannot run to capture payload.")
+        print(f"[!] You need the COMPLETE br_engine.py to use hook mode.")
+    except SystemExit:
+        pass
+    except Exception as e:
+        print(f"\n[!] Runtime error: {type(e).__name__}: {e}")
+        traceback.print_exc()
+    finally:
+        import builtins as _b
+        _b.eval = real_eval
+        _b.exec = real_exec
+        _b.compile = real_compile
+
+    print()
+    if _captured["done"]:
+        print(f"[✓] SUCCESS — decrypted source in {CAPTURE_FILE}")
+        print(f"[✓] Captured {len(_captured['chunks'])} chunk(s)")
+    else:
+        print(f"[!] No Python source was eval'd before execution ended.")
+        print(f"    · The file may be truncated (see above)")
+        print(f"    · Or the eval() may have been skipped due to integrity failure")
+        print(f"    · Or the payload may not have been triggered by the __main__ block")
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  MAIN
+# ═══════════════════════════════════════════════════════════════════
+def main():
+    args = sys.argv[1:]
+
+    mode = "auto"
+    target = "br_engine.py"
+
+    for a in args:
+        if a == "--hook":
+            mode = "hook"
+        elif a == "--static":
+            mode = "static"
+        elif not a.startswith("--"):
+            target = a
+
+    print()
+    print("╔" + "═" * 68 + "╗")
+    print("║" + " " * 15 + "JXE-CRYPT v3.0 DECODER" + " " * 32 + "║")
+    print("╚" + "═" * 68 + "╝")
+    print()
+
+    if mode == "static":
+        analyze(target)
+        return
+
+    if mode == "hook":
+        hook_run(target)
+        return
+
+    # auto — try static first to check completeness, then hook if complete
+    print(f"[auto] Target: {target}")
+    if not os.path.exists(target):
+        print(f"[!] File not found: {target}")
+        print(f"    Save your obfuscated file as '{target}' or pass a path.")
+        return
+
+    with open(target, "rb") as f:
+        raw = f.read()
+    try:
+        src = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        src = raw.decode("latin-1", errors="ignore")
+
+    try:
+        compile(src, target, "exec")
+        complete = True
+    except SyntaxError:
+        complete = False
+
+    if complete:
+        print("[auto] File compiles — running hook mode\n")
+        hook_run(target)
+    else:
+        print("[auto] File is truncated — running static mode only\n")
+        analyze(target)
+        print()
+        print("─" * 70)
+        print("  To capture realdecode.py you need the complete file.")
+        print("─" * 70)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\ninterrupted")
